@@ -1,0 +1,123 @@
+#pragma kernel GrassCulling
+
+uint grassCount;
+uint depthTextureSize;
+StructuredBuffer<float4x4> grassMatrixBuffer;
+bool isOpenGL;
+
+float4x4 vpMatrix;
+AppendStructuredBuffer<float4x4> cullResultBuffer;
+Texture2D hizTexture;
+
+
+// static float3 boundMin = float3(-0.2f, 0.0f, -0.3f);//包围盒最小点
+// static float3 boundMax = float3(0.2f, 0.5f, 0.3f);//包围盒最大点
+float3 boundMin;
+float3 boundMax;
+
+bool IsInClipSpace(float4 clipSpacePosition)
+{
+    if (isOpenGL)
+    {
+        return clipSpacePosition.x > -clipSpacePosition.w && clipSpacePosition.x < clipSpacePosition.w &&
+            clipSpacePosition.y > -clipSpacePosition.w && clipSpacePosition.y < clipSpacePosition.w &&
+            clipSpacePosition.z > -clipSpacePosition.w && clipSpacePosition.z < clipSpacePosition.w;
+    }
+    else
+    {
+        return clipSpacePosition.x > -clipSpacePosition.w && clipSpacePosition.x < clipSpacePosition.w &&
+            clipSpacePosition.y > -clipSpacePosition.w && clipSpacePosition.y < clipSpacePosition.w &&
+            clipSpacePosition.z > 0 && clipSpacePosition.z < clipSpacePosition.w;
+    }
+}
+
+[numthreads(640, 1, 1)]
+void GrassCulling(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= grassCount) return;
+    
+    float4x4 grassMatrix = grassMatrixBuffer[id.x];
+    float4x4 mvpMatrix = mul(vpMatrix, grassMatrix);
+    
+    float4 boundVerts[8];
+    boundVerts[0] = float4(boundMin, 1);
+    boundVerts[1] = float4(boundMax, 1);
+    boundVerts[2] = float4(boundMax.x, boundMax.y, boundMin.z, 1);
+    boundVerts[3] = float4(boundMin.x, boundMax.y, boundMax.z, 1);
+    boundVerts[4] = float4(boundMax.x, boundMin.y, boundMax.z, 1);
+    boundVerts[5] = float4(boundMin.x, boundMin.y, boundMax.z, 1);
+    boundVerts[6] = float4(boundMin.x, boundMax.y, boundMin.z, 1);
+    boundVerts[7] = float4(boundMax.x, boundMin.y, boundMin.z, 1);
+    
+    float minX = 1, minY = 1, minZ = 1, maxX = -1, maxY = -1, maxZ = -1;//NDC下新的的AABB各个参数
+
+    //_______________________________视锥剔除____________________________________________
+    bool isInclipSpace = false;
+    for (int i = 0; i< 8; i++)
+    {
+        float4 clipSpace = mul(mvpMatrix, boundVerts[i]);
+        if (!isInclipSpace && IsInClipSpace(clipSpace))
+            isInclipSpace = true;
+
+        float3 ndc = clipSpace.xyz / clipSpace.w;
+        if (minX > ndc.x) minX = ndc.x;
+        if (minY > ndc.y) minY = ndc.y;
+        if (minZ > ndc.z) minZ = ndc.z;
+        if (maxX < ndc.x) maxX = ndc.x;
+        if (maxY < ndc.y) maxY = ndc.y;
+        if (maxZ < ndc.z) maxZ = ndc.z;
+    }
+
+    if (!isInclipSpace)
+        return;
+    //_______________________________Hi-Z剔除____________________________________________
+    float2 uvLeftBottom = float2(minX, minY) *0.5 + 0.5;
+    float2 uvRightTop = float2(maxX, maxY) * 0.5 + 0.5;
+
+    float depth = maxZ;//DX11
+
+    if (isOpenGL)
+    {
+        depth = minZ;
+        depth = depth * 0.5 + 0.5;
+    }
+
+    uint mipmapLevel = (uint)clamp( log2(max(maxX - minX, maxY - minY) * 0.5 * depthTextureSize ), 0, log2(depthTextureSize) -4);
+    uint size = depthTextureSize / (1 << mipmapLevel);
+    //mipmap中草的投影所对应的坐标
+    uint2 pixelLeftBottom = uint2(clamp(uvLeftBottom.x * size, 0, size -1), clamp(uvLeftBottom.y * size, 0, size -1));
+    uint2 pixelRightTop = uint2(clamp(uvRightTop.x * size, 0, size -1), clamp(uvRightTop.y * size, 0, size -1));
+    float depthInTexture = hizTexture.mips[mipmapLevel][pixelLeftBottom].r;
+    if (isOpenGL)
+    {
+        if (pixelLeftBottom.x < pixelRightTop.x && pixelLeftBottom.y < pixelRightTop.y)
+        {
+            depthInTexture = max(max(hizTexture.mips[mipmapLevel][pixelLeftBottom], hizTexture.mips[mipmapLevel][pixelRightTop]),
+                max(hizTexture.mips[mipmapLevel][uint2(pixelLeftBottom.x, pixelRightTop.y)], hizTexture.mips[mipmapLevel][uint2(pixelRightTop.x, pixelLeftBottom.y)])).r;
+        }
+        else if (pixelLeftBottom.y < pixelRightTop.y || pixelLeftBottom.x < pixelRightTop.x)
+        {
+            depthInTexture = max(depthInTexture,hizTexture.mips[mipmapLevel][pixelRightTop]).r;
+        }
+
+        if (depthInTexture < depth)
+            return;
+    }
+    else
+    {
+        if (pixelLeftBottom.x < pixelRightTop.x && pixelLeftBottom.y < pixelRightTop.y)
+        {
+            depthInTexture = min(min(hizTexture.mips[mipmapLevel][pixelLeftBottom], hizTexture.mips[mipmapLevel][pixelRightTop]),
+                min(hizTexture.mips[mipmapLevel][uint2(pixelLeftBottom.x, pixelRightTop.y)], hizTexture.mips[mipmapLevel][uint2(pixelRightTop.x, pixelLeftBottom.y)])).r;
+        }
+        else if (pixelLeftBottom.y < pixelRightTop.y || pixelLeftBottom.x < pixelRightTop.x)
+        {
+            depthInTexture = min(depthInTexture,hizTexture.mips[mipmapLevel][pixelRightTop]).r;
+        }
+
+        if (depthInTexture > depth)
+            return;
+    }
+
+    cullResultBuffer.Append(grassMatrix);
+}
